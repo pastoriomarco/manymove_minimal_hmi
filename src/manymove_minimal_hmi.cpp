@@ -12,6 +12,7 @@
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <moveit_msgs/action/execute_trajectory.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 #include <algorithm>
@@ -45,6 +46,20 @@ enum class UiRunState
   kStopped
 };
 
+enum class CommandMode
+{
+  kService = 0,
+  kSignalTopic
+};
+
+enum class AckCommand
+{
+  kNone = 0,
+  kStart,
+  kStop,
+  kReset
+};
+
 class MinimalHmiNode : public rclcpp::Node
 {
 public:
@@ -53,16 +68,28 @@ public:
   {
     execute_action_name_ = this->declare_parameter<std::string>(
       "execute_action_name", "execution_manager");
+    command_mode_ = parse_command_mode(this->declare_parameter<std::string>(
+      "command_mode", "service"));
     start_service_ = this->declare_parameter<std::string>(
       "start_service", "/execution_manager/start");
     stop_service_ = this->declare_parameter<std::string>(
       "stop_service", "/execution_manager/stop");
     reset_service_ = this->declare_parameter<std::string>(
       "reset_service", "/execution_manager/reset");
+    signal_topic_ = this->declare_parameter<std::string>(
+      "signal_topic", "/execution_manager/signal");
+    signal_ack_topic_ = this->declare_parameter<std::string>(
+      "signal_ack_topic", "/execution_manager/signal_ack");
+    signal_ack_timeout_ms_ = this->declare_parameter<int>(
+      "signal_ack_timeout_ms", 1200);
 
-    start_client_ = this->create_client<std_srvs::srv::Trigger>(start_service_);
-    stop_client_ = this->create_client<std_srvs::srv::Trigger>(stop_service_);
-    reset_client_ = this->create_client<std_srvs::srv::Trigger>(reset_service_);
+    if (command_mode_ == CommandMode::kService) {
+      start_client_ = this->create_client<std_srvs::srv::Trigger>(start_service_);
+      stop_client_ = this->create_client<std_srvs::srv::Trigger>(stop_service_);
+      reset_client_ = this->create_client<std_srvs::srv::Trigger>(reset_service_);
+    } else {
+      signal_pub_ = this->create_publisher<std_msgs::msg::String>(signal_topic_, rclcpp::QoS(1));
+    }
 
     const std::string feedback_topic = action_topic(execute_action_name_, "feedback");
     const std::string status_topic = action_topic(execute_action_name_, "status");
@@ -76,44 +103,80 @@ public:
       status_topic, rclcpp::QoS(10),
       std::bind(&MinimalHmiNode::status_callback, this, std::placeholders::_1));
 
+    if (!signal_ack_topic_.empty()) {
+      signal_ack_sub_ = this->create_subscription<std_msgs::msg::String>(
+        signal_ack_topic_, rclcpp::QoS(10),
+        std::bind(&MinimalHmiNode::signal_ack_callback, this, std::placeholders::_1));
+    }
   }
 
   void request_start()
   {
-    send_trigger(start_client_, "Start");
+    if (command_mode_ == CommandMode::kService) {
+      send_trigger(start_client_, "Start");
+    } else {
+      publish_signal(AckCommand::kStart, "start");
+    }
   }
 
   void request_stop()
   {
-    send_trigger(stop_client_, "Stop");
+    if (command_mode_ == CommandMode::kService) {
+      send_trigger(stop_client_, "Stop");
+    } else {
+      publish_signal(AckCommand::kStop, "stop");
+    }
   }
 
   void request_reset()
   {
-    send_trigger(reset_client_, "Reset");
+    if (command_mode_ == CommandMode::kService) {
+      send_trigger(reset_client_, "Reset");
+    } else {
+      publish_signal(AckCommand::kReset, "reset");
+    }
   }
 
   bool is_running() const
   {
-    const bool active_goal = has_active_goal_.load(std::memory_order_relaxed);
-    if (!active_goal) {
+    if (has_status_.load(std::memory_order_relaxed) ||
+      has_feedback_.load(std::memory_order_relaxed)) {
+      const bool active_goal = has_active_goal_.load(std::memory_order_relaxed);
+      if (!active_goal) {
+        return false;
+      }
+
+      const auto feedback = static_cast<FeedbackState>(
+        feedback_state_.load(std::memory_order_relaxed));
+
+      if (feedback == FeedbackState::kPaused) {
+        return false;
+      }
+
+      return true;
+    }
+
+    const auto ack = static_cast<AckCommand>(
+      last_ack_command_.load(std::memory_order_relaxed));
+    if (ack == AckCommand::kStart) {
+      return true;
+    }
+    if (ack == AckCommand::kStop || ack == AckCommand::kReset) {
       return false;
     }
 
-    const auto feedback = static_cast<FeedbackState>(
-      feedback_state_.load(std::memory_order_relaxed));
-
-    if (feedback == FeedbackState::kPaused) {
-      return false;
-    }
-
-    return true;
+    return false;
   }
 
   UiRunState ui_state() const
   {
     if (!(has_status_.load(std::memory_order_relaxed) ||
       has_feedback_.load(std::memory_order_relaxed))) {
+      const auto ack = static_cast<AckCommand>(
+        last_ack_command_.load(std::memory_order_relaxed));
+      if (ack != AckCommand::kNone) {
+        return (ack == AckCommand::kStart) ? UiRunState::kRunning : UiRunState::kStopped;
+      }
       if (start_ready() && stop_ready() && reset_ready()) {
         return UiRunState::kStopped;
       }
@@ -130,17 +193,69 @@ public:
 
   bool start_ready() const
   {
-    return start_client_->service_is_ready();
+    if (command_mode_ == CommandMode::kSignalTopic) {
+      return static_cast<bool>(signal_pub_);
+    }
+    return start_client_ && start_client_->service_is_ready();
   }
 
   bool stop_ready() const
   {
-    return stop_client_->service_is_ready();
+    if (command_mode_ == CommandMode::kSignalTopic) {
+      return static_cast<bool>(signal_pub_);
+    }
+    return stop_client_ && stop_client_->service_is_ready();
   }
 
   bool reset_ready() const
   {
-    return reset_client_->service_is_ready();
+    if (command_mode_ == CommandMode::kSignalTopic) {
+      return static_cast<bool>(signal_pub_);
+    }
+    return reset_client_ && reset_client_->service_is_ready();
+  }
+
+  bool uses_signal_topic() const
+  {
+    return command_mode_ == CommandMode::kSignalTopic;
+  }
+
+  bool has_ack() const
+  {
+    return has_ack_.load(std::memory_order_relaxed);
+  }
+
+  bool has_action_info() const
+  {
+    return has_status_.load(std::memory_order_relaxed) ||
+      has_feedback_.load(std::memory_order_relaxed);
+  }
+
+  void check_pending_timeout()
+  {
+    if (command_mode_ != CommandMode::kSignalTopic) {
+      return;
+    }
+    if (!busy_.load(std::memory_order_relaxed)) {
+      return;
+    }
+    AckCommand pending = static_cast<AckCommand>(
+      pending_command_.load(std::memory_order_relaxed));
+    if (pending == AckCommand::kNone) {
+      return;
+    }
+
+    bool timed_out = false;
+    {
+      std::lock_guard<std::mutex> lock(pending_mutex_);
+      if (std::chrono::steady_clock::now() >= pending_deadline_) {
+        timed_out = true;
+      }
+    }
+    if (timed_out) {
+      clear_pending();
+      set_status_message("No signal_ack received yet");
+    }
   }
 
   bool consume_status_message(std::string & message)
@@ -204,6 +319,63 @@ private:
     return FeedbackState::kUnknown;
   }
 
+  static CommandMode parse_command_mode(const std::string & mode)
+  {
+    const std::string lower = to_lower(mode);
+    if (lower == "signal" || lower == "topic" || lower == "signal_topic") {
+      return CommandMode::kSignalTopic;
+    }
+    return CommandMode::kService;
+  }
+
+  static AckCommand parse_ack_command(const std::string & command)
+  {
+    if (command == "start") {
+      return AckCommand::kStart;
+    }
+    if (command == "stop") {
+      return AckCommand::kStop;
+    }
+    if (command == "reset") {
+      return AckCommand::kReset;
+    }
+    return AckCommand::kNone;
+  }
+
+  void set_pending_command(AckCommand command)
+  {
+    pending_command_.store(static_cast<int>(command), std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(pending_mutex_);
+    pending_deadline_ = std::chrono::steady_clock::now() +
+      std::chrono::milliseconds(std::max(0, signal_ack_timeout_ms_));
+  }
+
+  void clear_pending()
+  {
+    pending_command_.store(static_cast<int>(AckCommand::kNone), std::memory_order_relaxed);
+    busy_.store(false, std::memory_order_relaxed);
+  }
+
+  void publish_signal(AckCommand command, const std::string & label)
+  {
+    if (!signal_pub_) {
+      set_status_message("Signal topic not available");
+      return;
+    }
+
+    bool expected = false;
+    if (!busy_.compare_exchange_strong(expected, true)) {
+      set_status_message("Command already in progress");
+      return;
+    }
+
+    set_pending_command(command);
+    std_msgs::msg::String msg;
+    msg.data = label;
+    signal_pub_->publish(msg);
+    set_status_message("Sent " + label + " signal");
+  }
+
   void send_trigger(const rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr & client,
     const std::string & label)
   {
@@ -245,6 +417,15 @@ private:
       static_cast<int>(parse_feedback_state(msg->feedback.state)),
       std::memory_order_relaxed);
     has_feedback_.store(true, std::memory_order_relaxed);
+
+    const std::string state_text = msg->feedback.state;
+    if (!state_text.empty()) {
+      std::lock_guard<std::mutex> lock(feedback_mutex_);
+      if (state_text != last_feedback_state_) {
+        last_feedback_state_ = state_text;
+        set_status_message("State: " + state_text);
+      }
+    }
   }
 
   void status_callback(const action_msgs::msg::GoalStatusArray::SharedPtr msg)
@@ -263,6 +444,29 @@ private:
     has_status_.store(true, std::memory_order_relaxed);
   }
 
+  void signal_ack_callback(const std_msgs::msg::String::SharedPtr msg)
+  {
+    const std::string ack_text = to_lower(msg->data);
+    const AckCommand ack = parse_ack_command(ack_text);
+
+    if (ack != AckCommand::kNone) {
+      last_ack_command_.store(static_cast<int>(ack), std::memory_order_relaxed);
+      has_ack_.store(true, std::memory_order_relaxed);
+    }
+
+    if (!ack_text.empty()) {
+      set_status_message("Ack: " + ack_text);
+    }
+
+    if (command_mode_ == CommandMode::kSignalTopic) {
+      const AckCommand pending = static_cast<AckCommand>(
+        pending_command_.load(std::memory_order_relaxed));
+      if (pending != AckCommand::kNone && pending == ack) {
+        clear_pending();
+      }
+    }
+  }
+
   void set_status_message(const std::string & message)
   {
     {
@@ -273,15 +477,27 @@ private:
   }
 
   std::string execute_action_name_;
+  CommandMode command_mode_{CommandMode::kService};
   std::string start_service_;
   std::string stop_service_;
   std::string reset_service_;
+  std::string signal_topic_;
+  std::string signal_ack_topic_;
+  int signal_ack_timeout_ms_{1200};
 
   std::atomic<bool> has_active_goal_{false};
   std::atomic<bool> has_feedback_{false};
   std::atomic<bool> has_status_{false};
+  std::atomic<bool> has_ack_{false};
   std::atomic<int> feedback_state_{static_cast<int>(FeedbackState::kUnknown)};
+  std::atomic<int> last_ack_command_{static_cast<int>(AckCommand::kNone)};
+  std::atomic<int> pending_command_{static_cast<int>(AckCommand::kNone)};
   std::atomic<bool> busy_{false};
+
+  std::mutex pending_mutex_;
+  std::chrono::steady_clock::time_point pending_deadline_{std::chrono::steady_clock::time_point::min()};
+  std::mutex feedback_mutex_;
+  std::string last_feedback_state_;
 
   std::mutex status_mutex_;
   std::string status_message_;
@@ -290,6 +506,8 @@ private:
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr start_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr stop_client_;
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr reset_client_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr signal_pub_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr signal_ack_sub_;
 
   rclcpp::Subscription<moveit_msgs::action::ExecuteTrajectory_FeedbackMessage>::SharedPtr
     feedback_sub_;
@@ -418,6 +636,7 @@ public:
 private:
   void refresh_ui()
   {
+    node_->check_pending_timeout();
     const bool busy = node_->is_busy();
     const bool start_ready = node_->start_ready();
     const bool stop_ready = node_->stop_ready();
@@ -446,7 +665,11 @@ private:
       status_label_->setText(last_status_);
     } else if (last_status_.isEmpty()) {
       if (!start_ready || !stop_ready || !reset_ready) {
-        status_label_->setText("Waiting for services...");
+        status_label_->setText(node_->uses_signal_topic() ?
+          "Waiting for signal topic..." :
+          "Waiting for services...");
+      } else if (node_->uses_signal_topic() && !node_->has_ack() && !node_->has_action_info()) {
+        status_label_->setText("Waiting for signal_ack...");
       } else {
         status_label_->setText("Ready.");
       }

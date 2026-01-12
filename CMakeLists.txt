@@ -10,6 +10,7 @@ set(CMAKE_AUTORCC ON)
 
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(action_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
@@ -25,6 +26,7 @@ target_link_libraries(manymove_minimal_hmi
 
 ament_target_dependencies(manymove_minimal_hmi
   rclcpp
+  std_msgs
   std_srvs
   action_msgs
   moveit_msgs
