@@ -10,6 +10,7 @@
 #include <QWidget>
 
 #include <action_msgs/msg/goal_status_array.hpp>
+#include <control_msgs/msg/interface_value.hpp>
 #include <moveit_msgs/action/execute_trajectory.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/string.hpp>
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -46,10 +48,20 @@ enum class UiRunState
   kStopped
 };
 
+enum class SoftStopState
+{
+  kInactive = 0,
+  kStopping,
+  kStopped,
+  kResuming,
+  kFailed
+};
+
 enum class CommandMode
 {
   kService = 0,
-  kSignalTopic
+  kSignalTopic,
+  kSoftStop
 };
 
 enum class AckCommand
@@ -82,13 +94,29 @@ public:
       "signal_ack_topic", "/execution_manager/signal_ack");
     signal_ack_timeout_ms_ = this->declare_parameter<int>(
       "signal_ack_timeout_ms", 1200);
+    soft_stop_topic_ = this->declare_parameter<std::string>(
+      "soft_stop_topic", "/joint_trajectory_controller/soft_stop");
+    soft_stop_state_topic_ = this->declare_parameter<std::string>(
+      "soft_stop_state_topic", "/joint_trajectory_controller/soft_stop_state");
+    soft_stop_duration_ = this->declare_parameter<double>(
+      "soft_stop_duration", 0.5);
 
     if (command_mode_ == CommandMode::kService) {
       start_client_ = this->create_client<std_srvs::srv::Trigger>(start_service_);
       stop_client_ = this->create_client<std_srvs::srv::Trigger>(stop_service_);
       reset_client_ = this->create_client<std_srvs::srv::Trigger>(reset_service_);
-    } else {
+    } else if (command_mode_ == CommandMode::kSignalTopic) {
       signal_pub_ = this->create_publisher<std_msgs::msg::String>(signal_topic_, rclcpp::QoS(1));
+    } else {
+      auto soft_stop_qos = rclcpp::SystemDefaultsQoS();
+      soft_stop_qos.transient_local();
+      soft_stop_pub_ = this->create_publisher<control_msgs::msg::InterfaceValue>(
+        soft_stop_topic_, soft_stop_qos);
+      if (!soft_stop_state_topic_.empty()) {
+        soft_stop_state_sub_ = this->create_subscription<control_msgs::msg::InterfaceValue>(
+          soft_stop_state_topic_, soft_stop_qos,
+          std::bind(&MinimalHmiNode::soft_stop_state_callback, this, std::placeholders::_1));
+      }
     }
 
     const std::string feedback_topic = action_topic(execute_action_name_, "feedback");
@@ -103,7 +131,7 @@ public:
       status_topic, rclcpp::QoS(10),
       std::bind(&MinimalHmiNode::status_callback, this, std::placeholders::_1));
 
-    if (!signal_ack_topic_.empty()) {
+    if (command_mode_ == CommandMode::kSignalTopic && !signal_ack_topic_.empty()) {
       signal_ack_sub_ = this->create_subscription<std_msgs::msg::String>(
         signal_ack_topic_, rclcpp::QoS(10),
         std::bind(&MinimalHmiNode::signal_ack_callback, this, std::placeholders::_1));
@@ -114,8 +142,10 @@ public:
   {
     if (command_mode_ == CommandMode::kService) {
       send_trigger(start_client_, "Start");
-    } else {
+    } else if (command_mode_ == CommandMode::kSignalTopic) {
       publish_signal(AckCommand::kStart, "start");
+    } else {
+      publish_soft_stop_command(1.0, soft_stop_duration_);
     }
   }
 
@@ -123,8 +153,10 @@ public:
   {
     if (command_mode_ == CommandMode::kService) {
       send_trigger(stop_client_, "Stop");
-    } else {
+    } else if (command_mode_ == CommandMode::kSignalTopic) {
       publish_signal(AckCommand::kStop, "stop");
+    } else {
+      publish_soft_stop_command(0.0, soft_stop_duration_);
     }
   }
 
@@ -132,15 +164,23 @@ public:
   {
     if (command_mode_ == CommandMode::kService) {
       send_trigger(reset_client_, "Reset");
-    } else {
+    } else if (command_mode_ == CommandMode::kSignalTopic) {
       publish_signal(AckCommand::kReset, "reset");
+    } else {
+      set_status_message("Reset not supported in soft stop mode");
     }
   }
 
   bool is_running() const
   {
-    if (has_status_.load(std::memory_order_relaxed) ||
-      has_feedback_.load(std::memory_order_relaxed)) {
+    if (command_mode_ == CommandMode::kSoftStop &&
+      has_soft_stop_state_.load(std::memory_order_relaxed)) {
+      const auto state = static_cast<SoftStopState>(
+        soft_stop_state_.load(std::memory_order_relaxed));
+      return state != SoftStopState::kStopped;
+    }
+
+    if (has_action_info()) {
       const bool active_goal = has_active_goal_.load(std::memory_order_relaxed);
       if (!active_goal) {
         return false;
@@ -170,14 +210,17 @@ public:
 
   UiRunState ui_state() const
   {
-    if (!(has_status_.load(std::memory_order_relaxed) ||
-      has_feedback_.load(std::memory_order_relaxed))) {
+    if (!has_action_info()) {
+      if (command_mode_ == CommandMode::kSoftStop &&
+        has_soft_stop_state_.load(std::memory_order_relaxed)) {
+        return is_running() ? UiRunState::kRunning : UiRunState::kStopped;
+      }
       const auto ack = static_cast<AckCommand>(
         last_ack_command_.load(std::memory_order_relaxed));
       if (ack != AckCommand::kNone) {
         return (ack == AckCommand::kStart) ? UiRunState::kRunning : UiRunState::kStopped;
       }
-      if (start_ready() && stop_ready() && reset_ready()) {
+      if (start_ready() && stop_ready() && (!supports_reset() || reset_ready())) {
         return UiRunState::kStopped;
       }
       return UiRunState::kUnknown;
@@ -196,6 +239,9 @@ public:
     if (command_mode_ == CommandMode::kSignalTopic) {
       return static_cast<bool>(signal_pub_);
     }
+    if (command_mode_ == CommandMode::kSoftStop) {
+      return static_cast<bool>(soft_stop_pub_);
+    }
     return start_client_ && start_client_->service_is_ready();
   }
 
@@ -203,6 +249,9 @@ public:
   {
     if (command_mode_ == CommandMode::kSignalTopic) {
       return static_cast<bool>(signal_pub_);
+    }
+    if (command_mode_ == CommandMode::kSoftStop) {
+      return static_cast<bool>(soft_stop_pub_);
     }
     return stop_client_ && stop_client_->service_is_ready();
   }
@@ -212,7 +261,15 @@ public:
     if (command_mode_ == CommandMode::kSignalTopic) {
       return static_cast<bool>(signal_pub_);
     }
+    if (command_mode_ == CommandMode::kSoftStop) {
+      return false;
+    }
     return reset_client_ && reset_client_->service_is_ready();
+  }
+
+  bool supports_reset() const
+  {
+    return command_mode_ != CommandMode::kSoftStop;
   }
 
   bool uses_signal_topic() const
@@ -220,9 +277,24 @@ public:
     return command_mode_ == CommandMode::kSignalTopic;
   }
 
+  bool uses_soft_stop_topic() const
+  {
+    return command_mode_ == CommandMode::kSoftStop;
+  }
+
   bool has_ack() const
   {
     return has_ack_.load(std::memory_order_relaxed);
+  }
+
+  bool has_soft_stop_state() const
+  {
+    return has_soft_stop_state_.load(std::memory_order_relaxed);
+  }
+
+  SoftStopState soft_stop_state() const
+  {
+    return static_cast<SoftStopState>(soft_stop_state_.load(std::memory_order_relaxed));
   }
 
   bool has_action_info() const
@@ -325,6 +397,9 @@ private:
     if (lower == "signal" || lower == "topic" || lower == "signal_topic") {
       return CommandMode::kSignalTopic;
     }
+    if (lower == "soft_stop" || lower == "soft_stop_topic") {
+      return CommandMode::kSoftStop;
+    }
     return CommandMode::kService;
   }
 
@@ -340,6 +415,21 @@ private:
       return AckCommand::kReset;
     }
     return AckCommand::kNone;
+  }
+
+  static bool extract_interface_value(
+    const control_msgs::msg::InterfaceValue & msg,
+    const std::string & interface_name,
+    double & value)
+  {
+    const size_t limit = std::min(msg.interface_names.size(), msg.values.size());
+    for (size_t index = 0; index < limit; ++index) {
+      if (msg.interface_names[index] == interface_name) {
+        value = msg.values[index];
+        return true;
+      }
+    }
+    return false;
   }
 
   void set_pending_command(AckCommand command)
@@ -374,6 +464,20 @@ private:
     msg.data = label;
     signal_pub_->publish(msg);
     set_status_message("Sent " + label + " signal");
+  }
+
+  void publish_soft_stop_command(double target_factor, double duration)
+  {
+    if (!soft_stop_pub_) {
+      set_status_message("Soft stop topic not available");
+      return;
+    }
+
+    control_msgs::msg::InterfaceValue msg;
+    msg.interface_names = {"target_factor", "duration"};
+    msg.values = {target_factor, duration};
+    soft_stop_pub_->publish(msg);
+    set_status_message("Sent soft stop command");
   }
 
   void send_trigger(const rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr & client,
@@ -467,6 +571,19 @@ private:
     }
   }
 
+  void soft_stop_state_callback(const control_msgs::msg::InterfaceValue::SharedPtr msg)
+  {
+    double state_value = 0.0;
+    if (!extract_interface_value(*msg, "state", state_value)) {
+      return;
+    }
+    if (!std::isfinite(state_value)) {
+      return;
+    }
+    soft_stop_state_.store(static_cast<int>(state_value), std::memory_order_relaxed);
+    has_soft_stop_state_.store(true, std::memory_order_relaxed);
+  }
+
   void set_status_message(const std::string & message)
   {
     {
@@ -484,12 +601,17 @@ private:
   std::string signal_topic_;
   std::string signal_ack_topic_;
   int signal_ack_timeout_ms_{1200};
+  std::string soft_stop_topic_;
+  std::string soft_stop_state_topic_;
+  double soft_stop_duration_{0.5};
 
   std::atomic<bool> has_active_goal_{false};
   std::atomic<bool> has_feedback_{false};
   std::atomic<bool> has_status_{false};
   std::atomic<bool> has_ack_{false};
+  std::atomic<bool> has_soft_stop_state_{false};
   std::atomic<int> feedback_state_{static_cast<int>(FeedbackState::kUnknown)};
+  std::atomic<int> soft_stop_state_{static_cast<int>(SoftStopState::kInactive)};
   std::atomic<int> last_ack_command_{static_cast<int>(AckCommand::kNone)};
   std::atomic<int> pending_command_{static_cast<int>(AckCommand::kNone)};
   std::atomic<bool> busy_{false};
@@ -508,6 +630,8 @@ private:
   rclcpp::Client<std_srvs::srv::Trigger>::SharedPtr reset_client_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr signal_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr signal_ack_sub_;
+  rclcpp::Publisher<control_msgs::msg::InterfaceValue>::SharedPtr soft_stop_pub_;
+  rclcpp::Subscription<control_msgs::msg::InterfaceValue>::SharedPtr soft_stop_state_sub_;
 
   rclcpp::Subscription<moveit_msgs::action::ExecuteTrajectory_FeedbackMessage>::SharedPtr
     feedback_sub_;
@@ -641,6 +765,7 @@ private:
     const bool start_ready = node_->start_ready();
     const bool stop_ready = node_->stop_ready();
     const bool reset_ready = node_->reset_ready();
+    const bool reset_supported = node_->supports_reset();
 
     const UiRunState state = node_->ui_state();
     if (state == UiRunState::kRunning) {
@@ -652,9 +777,25 @@ private:
     }
 
     const bool running = node_->is_running();
-    start_button_->setEnabled(!running && start_ready && !busy);
-    reset_button_->setEnabled(!running && reset_ready && !busy);
-    stop_button_->setEnabled(running && stop_ready && !busy);
+    if (node_->uses_soft_stop_topic() && node_->has_soft_stop_state()) {
+      const SoftStopState state = node_->soft_stop_state();
+      const bool allow_start = start_ready && !busy &&
+        (state == SoftStopState::kStopped ||
+          state == SoftStopState::kStopping ||
+          state == SoftStopState::kFailed);
+      const bool allow_stop = stop_ready && !busy &&
+        (state == SoftStopState::kInactive ||
+          state == SoftStopState::kStopping ||
+          state == SoftStopState::kResuming ||
+          state == SoftStopState::kFailed);
+      start_button_->setEnabled(allow_start);
+      stop_button_->setEnabled(allow_stop);
+      reset_button_->setEnabled(false);
+    } else {
+      start_button_->setEnabled(!running && start_ready && !busy);
+      reset_button_->setEnabled(reset_supported && !running && reset_ready && !busy);
+      stop_button_->setEnabled(running && stop_ready && !busy);
+    }
     if (!busy) {
       reset_pending_action();
     }
@@ -664,12 +805,20 @@ private:
       last_status_ = QString::fromStdString(message);
       status_label_->setText(last_status_);
     } else if (last_status_.isEmpty()) {
-      if (!start_ready || !stop_ready || !reset_ready) {
-        status_label_->setText(node_->uses_signal_topic() ?
-          "Waiting for signal topic..." :
-          "Waiting for services...");
+      const bool commands_ready = start_ready && stop_ready && (!reset_supported || reset_ready);
+      if (!commands_ready) {
+        if (node_->uses_signal_topic()) {
+          status_label_->setText("Waiting for signal topic...");
+        } else if (node_->uses_soft_stop_topic()) {
+          status_label_->setText("Waiting for soft_stop topic...");
+        } else {
+          status_label_->setText("Waiting for command interface...");
+        }
       } else if (node_->uses_signal_topic() && !node_->has_ack() && !node_->has_action_info()) {
         status_label_->setText("Waiting for signal_ack...");
+      } else if (node_->uses_soft_stop_topic() && !node_->has_soft_stop_state() &&
+        !node_->has_action_info()) {
+        status_label_->setText("Waiting for soft_stop_state...");
       } else {
         status_label_->setText("Ready.");
       }

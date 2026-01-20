@@ -13,6 +13,7 @@ find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
 find_package(action_msgs REQUIRED)
+find_package(control_msgs REQUIRED)
 find_package(moveit_msgs REQUIRED)
 find_package(Qt5 REQUIRED COMPONENTS Widgets)
 
@@ -29,6 +30,7 @@ ament_target_dependencies(manymove_minimal_hmi
   std_msgs
   std_srvs
   action_msgs
+  control_msgs
   moveit_msgs
 )
 

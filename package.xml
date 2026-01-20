@@ -12,6 +12,7 @@
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
   <depend>action_msgs</depend>
+  <depend>control_msgs</depend>
   <depend>moveit_msgs</depend>
 
   <build_depend>qtbase5-dev</build_depend>
